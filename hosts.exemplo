@@ -1,0 +1,13 @@
+# hostfile de exemplo para o cluster LASDPC (formato OpenMPI).
+# Cada hal tem 4 nucleos fisicos (i7-4790, 8 threads com HT).
+# hal11 e hal12 estavam indisponiveis. Copie para "hosts" e deixe so os nos
+# que estiverem livres na hora (e que aceitem ssh sem senha a partir do no atual).
+# Para MPICH, o formato e "hal01:4".
+hal01 slots=4
+hal02 slots=4
+hal03 slots=4
+hal04 slots=4
+hal05 slots=4
+hal06 slots=4
+hal07 slots=4
+hal08 slots=4

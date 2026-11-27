@@ -1,3 +1,5 @@
 fire_mpi_omp
+fire_seq
 resultados/
 *.o
+__pycache__/

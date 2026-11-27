@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
 # Testes de corretude do fire_mpi_omp.
-#  1) compara a saida (menos a linha "tempo") com a versao sequencial do
-#     Trabalho 1 para varias combinacoes de processos MPI x threads OMP
+#  1) compara a saida (menos a linha "tempo") com a versao sequencial
+#     (fire_seq.c, do Trabalho 1, sem alteracoes) para varias combinacoes de processos MPI x threads OMP
 #  2) confere que entradas invalidas geram "Erro:" sem travar nenhum processo
 #
 # Uso (a partir da pasta trabalho2):  ./testes/roda_testes.sh
-# Variaveis opcionais: NPS="1 2 3 4"  THREADS="1 2 4"  SEQ_SRC=testes/fire_seq.c
+# Variaveis opcionais: NPS="1 2 3 4"  THREADS="1 2 4"
 set -u
 cd "$(dirname "$0")/.."
 
 NPS=${NPS:-"1 2 3 4"}
 THREADS=${THREADS:-"1 2 4"}
-SEQ_SRC=${SEQ_SRC:-testes/fire_seq.c}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-make -s fire_mpi_omp || exit 1
+make -s all || exit 1
 
 # OpenMPI recusa mais processos que nucleos sem --oversubscribe
 MPIRUN="mpirun"
@@ -23,14 +22,12 @@ if mpirun --version 2>&1 | grep -qi "open mpi"; then
     MPIRUN="mpirun --oversubscribe"
 fi
 
-# referencia: o sequencial do Trab1, sem nenhuma alteracao
-gcc -O2 -std=gnu99 -fopenmp "$SEQ_SRC" -o "$TMP/fire_seq_ref" || exit 1
 
 ok=0; falhas=0
 
 echo "=== 1) mesma saida que o sequencial (NP: $NPS | T: $THREADS) ==="
 for entrada in testes/entrada_*.txt; do
-    "$TMP/fire_seq_ref" "$entrada" | grep -v '^tempo:' > "$TMP/esperado"
+    ./fire_seq "$entrada" | grep -v '^tempo:' > "$TMP/esperado"
     for t in $THREADS; do
         # troca o T (4o campo da 1a linha) para testar varias quantidades de threads
         awk -v t="$t" 'NR==1{$4=t} {print}' "$entrada" > "$TMP/entrada_t.txt"
