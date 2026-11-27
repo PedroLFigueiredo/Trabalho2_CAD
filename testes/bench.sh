@@ -23,7 +23,7 @@ SAIDA=${SAIDA:-resultados}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-make -s all || exit 1
+make -s fire_mpi_omp fire_seq || exit 1
 mkdir -p "$SAIDA"
 CSV="$SAIDA/bench.csv"
 

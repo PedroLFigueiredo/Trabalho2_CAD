@@ -50,3 +50,11 @@ python3 analisa.py resultados/bench.csv        # precisa de matplotlib para as f
 Saídas em `resultados/`: tabela no terminal (média, desvio, CV, IC 95%, speedup e eficiência),
 `tabelas.tex` e `fig1_tempo`, `fig2_speedup`, `fig3_eficiencia` (.pdf/.png).
 O speedup "relativo" usa o próprio `fire_mpi_omp` com NP=1, T=1; o "real" usa o `fire_seq`.
+
+## 8. Relatório e entrega (local)
+1. Em `relatorio/relatorio.tex`, troque cada `\PREENCHER{...}` (aparece em vermelho no PDF) pelo valor medido:
+   nomes do grupo, ambiente (de `resultados/ambiente.txt`), saída do `make testes`, a tabela de saídas
+   (`make run_seq ENTRADA=testes/entrada_carga_grande.txt` etc.) e a análise com os números de `analisa.py`.
+   As tabelas e figuras de `resultados/` já entram sozinhas.
+2. `make zip` compila o relatório (latexmk) e gera `Trabalho2.zip` com `fire_mpi_omp.c`, `Makefile` e `relatorio.pdf`.
+3. Confira que não sobrou `PREENCHER`: `pdftotext relatorio.pdf - | grep PREENCHER` não deve imprimir nada.

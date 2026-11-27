@@ -5,9 +5,11 @@ Simulação paralela em **C/MPI/OpenMP** da propagação direcional de incêndio
 ## Compilar e executar
 
 ```bash
-make                     # fire_mpi_omp (versão paralela) e fire_seq (sequencial, do Trabalho 1)
+make                     # fire_mpi_omp (versão paralela)
+make fire_seq            # sequencial do Trabalho 1 (base do speedup)
 mpirun --hostfile <arq_hosts> -np <NPrc> ./fire_mpi_omp <arq_entrada>
 ./fire_seq <arq_entrada>
+make zip                 # Trabalho2.zip da entrega: fire_mpi_omp.c, Makefile, relatorio.pdf
 ```
 
 O número de threads OpenMP por processo é o `T` da primeira linha da entrada.
@@ -25,7 +27,8 @@ Com OpenMPI, use `--bind-to none` para que as threads não fiquem presas a um ú
 |---|---|
 | `fire_mpi_omp.c` | versão paralela C/MPI/OpenMP (Trabalho 2) |
 | `fire_seq.c` | versão sequencial do Trabalho 1, sem alterações (referência e base do speedup) |
-| `Makefile` | `make`, `make run`, `make testes`, `make bench` |
+| `Makefile` | `make`, `make run`, `make testes`, `make bench`, `make relatorio`, `make zip` |
+| `relatorio/relatorio.tex` | relatório (PCAM, implementação, ambiente, resultados); lê tabelas e figuras de `resultados/` |
 | `testes/roda_testes.sh` | corretude: compara com o sequencial em vários NP × T e testa entradas inválidas |
 | `testes/bench.sh` | bateria de desempenho → `resultados/bench.csv` e `resultados/ambiente.txt` |
 | `testes/entrada_*.txt` | cargas do Trabalho 1 e casos de borda |

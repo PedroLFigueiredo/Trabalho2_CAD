@@ -10,9 +10,10 @@ NP       ?= 4
 HOSTFILE ?= hosts
 ENTRADA  ?= testes/entrada_carga_media.txt
 
-.PHONY: all run run_local run_seq testes bench clean
+.PHONY: all run run_local run_seq testes bench relatorio zip clean
 
-all: $(PAR) $(SEQ)
+# "make" so compila a versao paralela: o .zip da entrega nao leva o fire_seq.c
+all: $(PAR)
 
 $(PAR): $(PAR).c
 	$(MPICC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -33,12 +34,21 @@ run_seq: $(SEQ)
 	./$(SEQ) $(ENTRADA)
 
 # compara com a versao sequencial em varios NP x T
-testes: all
+testes: $(PAR) $(SEQ)
 	./testes/roda_testes.sh
 
 # bateria de desempenho: make bench HOSTFILE=hosts
-bench: all
+bench: $(PAR) $(SEQ)
 	./testes/bench.sh $(HOSTFILE)
+
+# relatorio.pdf a partir de relatorio/relatorio.tex (usa resultados/ do analisa.py)
+relatorio:
+	cd relatorio && latexmk -pdf -interaction=nonstopmode relatorio.tex && cp relatorio.pdf ..
+
+# pacote da entrega (secao 14): fire_mpi_omp.c, Makefile e relatorio.pdf
+zip: relatorio
+	rm -f Trabalho2.zip
+	zip Trabalho2.zip $(PAR).c Makefile relatorio.pdf
 
 clean:
 	rm -f $(PAR) $(SEQ)

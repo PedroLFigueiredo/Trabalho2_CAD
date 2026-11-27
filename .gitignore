@@ -3,3 +3,7 @@ fire_seq
 resultados/
 *.o
 __pycache__/
+relatorio/*
+!relatorio/relatorio.tex
+relatorio.pdf
+Trabalho2.zip

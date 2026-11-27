@@ -1,0 +1,380 @@
+% Relatorio do Trabalho 2 - SSC0903
+% Compilar: make relatorio  (na raiz; gera ../relatorio.pdf)
+% Tabelas e figuras sao lidas de ../resultados/ (python3 analisa.py resultados/bench.csv).
+% Antes de entregar: procurar por \PREENCHER e trocar pelos valores medidos.
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../resultados/}}
+\newcommand{\PREENCHER}[1]{\textcolor{red}{\textbf{[PREENCHER: #1]}}}
+% inclui figura do analisa.py se ela existir; senao deixa um aviso no lugar
+\newcommand{\figres}[2]{%
+  \IfFileExists{../resultados/#1.pdf}%
+    {\includegraphics[width=\linewidth]{#1.pdf}}%
+    {\fbox{\parbox{0.9\linewidth}{\centering\PREENCHER{rodar analisa.py para gerar \detokenize{#1}.pdf}}}}%
+  \caption{#2}}
+
+\lstset{basicstyle=\ttfamily\small, columns=fullflexible, frame=single, breaklines=true}
+
+\title{SSC0903 -- Computação de Alto Desempenho\\[2pt]
+\large Trabalho 2: simulação paralela em C/MPI/OpenMP da propagação direcional de incêndio com zonas de contenção}
+\author{%
+  Guilherme Antonio Costa Bandeira -- NUSP \PREENCHER{}\\
+  Juan Marques Jordao -- NUSP \PREENCHER{}\\
+  Newton Eduardo Pena Villegas -- NUSP \PREENCHER{}\\
+  Pedro Louro Fernandes -- NUSP 13672446\\
+  Pedro Lucas Figueiredo Bahiense -- NUSP \PREENCHER{}}
+\date{Novembro de 2026}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\section{Introdução}
+
+Este relatório descreve a versão paralela em C com MPI e OpenMP (\texttt{fire\_mpi\_omp.c})
+da simulação de propagação de incêndio especificada no enunciado. A simulação é um autômato
+celular sobre uma matriz $L \times C$: a cada passo, cada célula intacta calcula o seu potencial
+de ignição a partir dos 8 vizinhos de Moore em chamas, ponderados pela direção e intensidade do
+vento, pelo fator de combustível da cobertura e pela umidade; células em chamas consomem o seu
+tempo de queima; zonas de contenção são ativadas em passos pré-determinados.
+
+A simulação é determinística, e a versão paralela produz exatamente a mesma saída (todas as
+linhas, exceto \texttt{tempo}) que a versão sequencial do Trabalho~1, para qualquer número de
+processos e de \textit{threads} (Seção~\ref{sec:corretude}).
+
+% =====================================================================
+\section{Solução paralela: projeto PCAM}
+
+\subsection{Particionamento}
+
+A unidade natural de trabalho é a \textbf{célula}: o próximo estado de cada uma das $L\cdot C$
+células depende apenas do estado atual dela e dos seus 8 vizinhos (decomposição de domínio, de
+granularidade fina). Por passo, as tarefas primitivas são:
+(i) ativar a zona de contenção da célula, se \texttt{ativacao[i] == p};
+(ii) calcular o próximo estado e o próximo tempo de queima;
+(iii) contribuir para os 6 contadores do passo (não combustíveis, intactas, em chamas, queimadas,
+contenção e novas ignições).
+Como o próximo estado é calculado somente a partir do estado atual (duas matrizes,
+\texttt{estado\_atual}/\texttt{proximo\_estado}, e dois vetores de tempo), todas as tarefas de um
+mesmo passo são independentes entre si.
+
+A geração da cobertura e da umidade \textbf{não} é particionável: \texttt{rand\_r} é uma
+recorrência, e a semente da célula $i$ depende de todas as anteriores. O mesmo vale para o
+\textit{checksum}, que o enunciado exige sequencial e na ordem linear. Ambos ficam fora do trecho
+cronometrado.
+
+\subsection{Comunicação}
+
+\begin{itemize}
+  \item \textbf{Local (estêncil):} cada célula lê os 8 vizinhos do passo anterior. A comunicação
+        é feita uma vez por passo, depois da ativação das zonas, porque a contenção altera estados
+        que os vizinhos leem.
+  \item \textbf{Global (redução):} os 6 contadores de cada passo são somas sobre a matriz
+        inteira; a condição de parada (\texttt{em\_chamas == 0}) depende do contador global de
+        células em chamas.
+  \item \textbf{Distribuição e coleta:} configuração, focos e zonas (pequenos) vão a todos;
+        cobertura e umidade (geradas sequencialmente) são espalhadas; estado e tempo finais são
+        recolhidos para o \textit{checksum}.
+\end{itemize}
+
+\subsection{Aglomeração}
+
+As células são aglomeradas em \textbf{blocos de linhas contíguas} (decomposição 1D), um por
+processo MPI: as primeiras $L \bmod NP$ partições recebem uma linha a mais, o que dá
+desbalanceamento máximo de uma linha. Com isso, a comunicação local de cada bloco se reduz a
+\textbf{duas linhas por passo} (a primeira e a última), com $C$ bytes cada, enquanto o cálculo é
+de $\approx L\,C/NP$ células. A razão comunicação/cálculo é, portanto,
+$\approx 2NP/L$ por passo: para a carga grande ($L=2500$) e $NP=8$, cerca de 0,6\%.
+A decomposição 1D foi escolhida no lugar da 2D porque cada linha é contígua na memória (troca sem
+empacotamento, um único \texttt{MPI\_Isend} por vizinho) e porque o número de processos usados
+($\le 8$) é muito menor que $L$.
+
+Cada bloco local é guardado com uma \textbf{moldura}: uma linha fantasma em cima e outra embaixo
+(cópias das linhas dos processos vizinhos) e uma coluna fantasma de cada lado. Na borda do domínio
+a moldura fica no estado ``não combustível'', que nunca está em chamas; assim o cálculo do
+potencial não precisa testar limites da matriz (vizinhos fora da matriz são ignorados
+automaticamente).
+
+Dentro de cada processo, as linhas do bloco são aglomeradas em fatias para as $T$
+\textit{threads} OpenMP (\texttt{omp for schedule(static)}, já que todas as linhas têm o mesmo
+custo), e as colunas de cada linha são processadas por instruções SIMD.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=0.55cm,y=0.42cm]
+  \foreach \b/\y/\cor in {0/8/blue!12, 1/4/orange!15, 2/0/green!12}{
+    \fill[\cor] (0,\y) rectangle (12,\y+3);
+    \draw (0,\y) rectangle (12,\y+3);
+    \node[right] at (12.3,\y+1.5) {\small processo \b};
+  }
+  % linhas de borda e fantasmas do processo 1
+  \fill[orange!45] (0,6) rectangle (12,7);
+  \fill[orange!45] (0,4) rectangle (12,5);
+  \draw[dashed,thick] (-0.3,7) rectangle (12.3,8.0);
+  \draw[dashed,thick] (-0.3,3.0) rectangle (12.3,4);
+  \node[left] at (-0.4,7.5) {\scriptsize fantasma (do proc.~0)};
+  \node[left] at (-0.4,3.5) {\scriptsize fantasma (do proc.~2)};
+  \node at (6,5.5) {\scriptsize linhas internas: calculadas durante a troca};
+\end{tikzpicture}
+\caption{Decomposição 1D em blocos de linhas. As linhas de borda do processo 1 (tom mais escuro)
+são enviadas aos vizinhos e dependem das linhas fantasmas recebidas; as linhas internas não
+dependem de comunicação.}
+\label{fig:decomp}
+\end{figure}
+
+\subsection{Mapeamento}
+
+Cada bloco é mapeado a um processo MPI, e cada processo usa $T$ \textit{threads} (o $T$ da
+entrada). Nos experimentos, o \texttt{mpirun} distribui \textbf{um processo por nó} antes de
+repetir nós (\texttt{-{}-map-by node}, com \texttt{-{}-bind-to none} para que as $T$
+\textit{threads} não fiquem presas a um único núcleo), de modo que processos vizinhos na
+decomposição usam a rede e as \textit{threads} de um processo compartilham a memória do nó.
+Como a carga por célula é uniforme, o mapeamento estático (blocos de tamanho igual) já é
+balanceado; não há necessidade de balanceamento dinâmico.
+
+% =====================================================================
+\section{Implementação}
+
+\subsection{Fluxo do programa}
+
+\begin{enumerate}
+  \item \texttt{MPI\_Init\_thread} com \texttt{MPI\_THREAD\_FUNNELED}: todas as chamadas MPI dentro
+        da região paralela são feitas pela \textit{thread} mestre (\texttt{omp master}).
+  \item O processo 0 lê e valida a entrada (todas as verificações da Seção 5 do enunciado) e gera
+        cobertura e umidade. Em caso de erro, ele imprime \texttt{Erro: ...} e um
+        \texttt{MPI\_Bcast} da flag de validade faz \textbf{todos} os processos terminarem juntos,
+        sem nenhum ficar bloqueado numa coletiva.
+  \item \texttt{MPI\_Bcast} da configuração, dos focos e das zonas; \texttt{MPI\_Scatterv} da
+        cobertura e da umidade (cada processo recebe só o seu bloco).
+  \item Cada processo monta, fora do trecho cronometrado e com \texttt{omp parallel for}, o estado
+        inicial, os focos e o mapa \texttt{ativacao} do seu bloco (com o menor passo em zonas
+        sobrepostas).
+  \item \texttt{MPI\_Barrier} e início da cronometragem com \texttt{omp\_get\_wtime()}.
+  \item Núcleo da simulação (Seção~\ref{sec:nucleo}).
+  \item O tempo reportado é o do processo mais lento (\texttt{MPI\_Reduce} com \texttt{MPI\_MAX}).
+  \item \texttt{MPI\_Gatherv} do estado e do tempo finais para o processo 0, que calcula o
+        \textit{checksum} sequencialmente, os percentuais e imprime a saída.
+\end{enumerate}
+
+\subsection{Núcleo cronometrado}
+\label{sec:nucleo}
+
+O núcleo inteiro fica dentro de uma \textbf{região paralela persistente}
+(\texttt{\#pragma omp parallel}): as $T$ \textit{threads} são criadas uma única vez e percorrem
+juntas o laço de passos. Para cada passo $p$:
+
+\begin{enumerate}
+  \item \textbf{Ativação das zonas} (só se alguma zona é ativada em $p$, informação pré-computada
+        em \texttt{tem\_zona[p]}): \texttt{omp for} sobre as linhas e \texttt{omp simd} sobre as
+        colunas; a seleção \texttt{intacta $\to$ contenção} é escrita sem desvio.
+  \item \textbf{Troca das linhas fantasmas}: a mestre dispara \texttt{MPI\_Irecv}/\texttt{MPI\_Isend}
+        das duas linhas de borda (com \texttt{MPI\_PROC\_NULL} nas bordas do domínio, o que torna a
+        troca uma operação vazia).
+  \item \textbf{Linhas internas} ($2..nl-1$), que não dependem das fantasmas:
+        \texttt{omp for nowait} com redução dos contadores. Elas são calculadas
+        \textbf{enquanto as mensagens viajam} (sobreposição de comunicação e cálculo).
+  \item \textbf{Linhas de borda}: a mestre faz \texttt{MPI\_Waitall} e cria uma
+        \texttt{omp task} para cada linha de borda; a \textit{thread} que terminar a sua parte das
+        linhas internas primeiro executa essas \textit{tasks} na barreira.
+  \item \textbf{Estatísticas, troca e parada}: um único \texttt{MPI\_Allreduce} soma os 6
+        contadores de todos os processos. Ele entrega a todos, ao mesmo tempo, as estatísticas do
+        passo e a condição de parada (\texttt{em\_chamas == 0}), que fica então idêntica em todos
+        os processos e \textit{threads}. A mestre atualiza o total e o pico de ignições (empate fica
+        com o primeiro passo) e troca os ponteiros das matrizes (\texttt{estado}$\leftrightarrow$%
+        \texttt{proximo\_estado}, \texttt{tempo}$\leftrightarrow$\texttt{proximo\_tempo}); uma
+        barreira garante que todas as \textit{threads} vejam a troca e a flag de parada antes do
+        passo seguinte.
+\end{enumerate}
+
+O cálculo de uma linha (\texttt{processa\_linha}) não tem desvios: a soma dos pesos dos vizinhos
+é $S=\sum_v P_v\cdot[\text{vizinho}_v\text{ em chamas}]$, com os 9 pesos $P_v$ pré-calculados a
+partir do vento ($P_v=\max(1,P_{\text{básico}}+\text{intensidade}\times A)$); o potencial
+$I=\lfloor S\cdot\text{fator}\cdot(100-\text{umidade})/100\rfloor$ é calculado para todas as
+células, e as escolhas de estado viram seleções. Isso permite ao compilador vetorizar o laço
+(\texttt{omp simd} com redução dos contadores). Toda a aritmética é inteira.
+
+\subsection{Atendimento aos requisitos da Seção 13}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{5.2cm}p{10cm}}
+\toprule
+\textbf{Requisito} & \textbf{Como foi atendido} \\
+\midrule
+$NP$ processos e $T$ \textit{threads} & processos criados pelo \texttt{mpirun}; \texttt{num\_threads(T)} em todas as regiões paralelas \\
+Regiões paralelas persistentes & uma única região \texttt{omp parallel} envolve todo o laço de passos \\
+Ativação das zonas paralela & \texttt{omp for} + \texttt{omp simd} \\
+Atualização da matriz paralela & decomposição MPI + \texttt{omp for} + \texttt{omp simd} + \texttt{omp task} \\
+Coletivas MPI sempre que possível & \texttt{MPI\_Bcast}, \texttt{MPI\_Scatterv}, \texttt{MPI\_Allreduce}, \texttt{MPI\_Reduce}, \texttt{MPI\_Gatherv}, \texttt{MPI\_Barrier}; a troca de fronteiras é ponto a ponto por natureza (só entre vizinhos) \\
+\texttt{omp tasks}, \texttt{omp for}, \texttt{simd} & linhas de borda como \textit{tasks}; linhas internas e zonas com \texttt{omp for}; colunas com \texttt{simd} \\
+Reduções para os contadores & \texttt{reduction(+:...)} no OpenMP e \texttt{MPI\_Allreduce} entre processos \\
+Sem \texttt{critical}/\texttt{atomic} & nenhum é usado; contadores das \textit{tasks} vão em posições separadas (\texttt{borda[0]}, \texttt{borda[1]}) \\
+Sem condições de corrida & duas matrizes: lê-se só do estado atual e cada célula do próximo estado é escrita por uma única \textit{thread} \\
+Troca segura das matrizes & troca de ponteiros feita só pela mestre, entre duas barreiras \\
+Condição de parada compartilhada & obtida do \texttt{MPI\_Allreduce} (igual em todos os processos) e lida pelas \textit{threads} após barreira \\
+Resultado independente de $NP$ e $T$ & cobertura/umidade geradas por um único processo na ordem linear; somas inteiras (comutativas); \textit{checksum} sequencial \\
+\bottomrule
+\end{tabular}
+\caption{Requisitos da Seção 13 do enunciado e como foram atendidos.}
+\end{table}
+
+% =====================================================================
+\section{Corretude}
+\label{sec:corretude}
+
+O script \texttt{testes/roda\_testes.sh} compara todas as linhas da saída (exceto
+\texttt{tempo}) com as da versão sequencial do Trabalho~1, para $NP \in \{1,2,3,4\}$ e
+$T \in \{1,2,4\}$, nas cargas do Trabalho~1 e em casos de borda: matriz com só 3 linhas (mais
+processos que linhas por bloco, incluindo processos sem nenhuma linha), entrada sem fogo (nenhum
+passo executado), vento com intensidade zero, focos nos cantos e zonas encostadas na borda
+permitida. O $NP=3$ testa partições de tamanhos diferentes. O script também verifica que
+20 entradas inválidas (uma para cada regra da Seção 5) produzem \texttt{Erro:} e terminam todos
+os processos sem travar. Além disso, o \textit{checksum} de cada execução da bateria de
+desempenho é conferido pelo \texttt{analisa.py}.
+
+\PREENCHER{resultado do make testes no cluster, ex.: ``N ok, 0 falha(s)''}
+
+A Tabela~\ref{tab:saidas} mostra a saída obtida para as cargas usadas nos experimentos (idêntica
+para todas as combinações de $NP$ e $T$).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+ & \textbf{Pequena} & \textbf{Média} & \textbf{Grande} \\
+\midrule
+passos               & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+nao\_combustiveis    & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+intactas             & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+em\_chamas           & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+queimadas            & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+contencao            & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+total\_ignicoes      & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+pico\_ignicoes       & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+percentual\_queimado & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+percentual\_protegido& \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+checksum             & \PREENCHER{} & \PREENCHER{} & \PREENCHER{} \\
+\bottomrule
+\end{tabular}
+\caption{Saída da simulação para as cargas dos experimentos (colar de \texttt{make run}).}
+\label{tab:saidas}
+\end{table}
+
+% =====================================================================
+\section{Ambiente experimental e metodologia}
+
+\paragraph{Ambiente.} Cluster do LASDPC (ICMC/USP), nós \texttt{hal}: cada nó tem um Intel Core
+i7-4790 (4 núcleos físicos, 8 \textit{threads} com \textit{Hyper-Threading}).
+\PREENCHER{memória por nó, rede entre os nós, sistema operacional, versão do gcc e da biblioteca
+MPI (OpenMPI/MPICH): copiar de resultados/ambiente.txt}. Nós usados:
+\PREENCHER{lista do hostfile}. Compilação: \texttt{mpicc -O3 -std=gnu99 -fopenmp} (paralelo) e
+\texttt{gcc -O2 -std=gnu99 -fopenmp} (sequencial, as mesmas flags do Trabalho~1).
+
+\paragraph{Cargas.} Foram usadas três entradas (arquivos em \texttt{testes/}):
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{Carga} & $L$ & $C$ & \textbf{células} & $P$ & \textbf{focos} & \textbf{zonas} \\
+\midrule
+Pequena & 400  & 500  & 200\,000   & 80  & 3  & 2 \\
+Média   & 1200 & 1500 & 1\,800\,000 & 100 & 6  & 4 \\
+Grande  & 2500 & 2500 & 6\,250\,000 & 100 & 10 & 6 \\
+\bottomrule
+\end{tabular}
+\caption{Cargas dos experimentos.}
+\end{table}
+
+\paragraph{Configurações e repetições.} $NP \in \{1,2,4,8\}$ processos (um por nó) e
+$T \in \{1,2,4\}$ \textit{threads} por processo (até 32 núcleos no total), além da versão
+sequencial. Cada configuração foi executada \PREENCHER{10} vezes (\texttt{testes/bench.sh}),
+sem outros experimentos simultâneos nos mesmos nós. São reportados a média, o desvio padrão, o
+coeficiente de variação e o intervalo de confiança de 95\% (\textit{t} de Student).
+O tempo medido é o do núcleo da simulação, como definido na Seção 12 do enunciado.
+
+\paragraph{Métricas.} $\text{Speedup}(NP,T) = t_{\text{base}} / t(NP,T)$ e
+$\text{Eficiência} = \text{Speedup}/(NP\cdot T)$. São usadas duas bases: o próprio
+\texttt{fire\_mpi\_omp} com $NP=1$, $T=1$ (\textbf{speedup relativo}, que mede a escalabilidade
+da paralelização) e a versão sequencial do Trabalho~1 (\textbf{speedup real}).
+
+% =====================================================================
+\section{Resultados}
+
+\IfFileExists{../resultados/tabelas.tex}%
+  {\input{../resultados/tabelas.tex}}%
+  {\noindent\PREENCHER{rodar python3 analisa.py resultados/bench.csv para gerar resultados/tabelas.tex}}
+
+\begin{figure}[H]
+\centering
+\figres{fig1_tempo}{Tempo médio do núcleo (escala logarítmica) com desvio padrão.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\figres{fig2_speedup}{Speedup relativo a $NP=1$, $T=1$; linhas pontilhadas: speedup ideal $NP\cdot T$.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\figres{fig3_eficiencia}{Eficiência relativa a $NP=1$, $T=1$.}
+\end{figure}
+
+% =====================================================================
+\section{Análise dos resultados}
+
+\paragraph{Variabilidade.} \PREENCHER{comentar o CV das medições (ex.: abaixo de X\% em todas
+as configurações da carga grande) e se algum ponto destoa.}
+
+\paragraph{Escalabilidade com processos ($NP$).} Pelo modelo da aglomeração, cada processo
+troca $2C$ bytes por passo e participa de um \texttt{MPI\_Allreduce} de 48 bytes, enquanto calcula
+$L\,C/NP$ células. O custo de comunicação por passo é dominado pela latência da rede (duas
+mensagens pequenas e uma redução de $\log_2 NP$ etapas) e quase não depende do tamanho da carga,
+enquanto o cálculo diminui com $NP$. Por isso, espera-se boa eficiência na carga grande e queda
+mais rápida na carga pequena, em que cada processo passa a ter pouco trabalho por passo e a
+latência das mensagens deixa de ser escondida pelo cálculo das linhas internas.
+\PREENCHER{confirmar ou refutar com os números: speedup e eficiência de NP=8 em cada carga}.
+
+\paragraph{Escalabilidade com \textit{threads} ($T$).} \PREENCHER{comparar T=1, 2 e 4 com NP fixo.}
+O laço da atualização lê 5 vetores de bytes e escreve 2 por célula, com pouco cálculo; com 4
+\textit{threads} por nó ele tende a ficar limitado pela largura de banda da memória, o que limita
+o ganho de $T=2$ para $T=4$. Distribuir o mesmo número total de núcleos por mais nós (maior $NP$)
+soma a banda de memória de vários nós; \PREENCHER{comparar, p.ex., NP=4,T=1 com NP=1,T=4}.
+
+\paragraph{Speedup real.} \PREENCHER{comparar fire\_mpi\_omp com NP=1, T=1 contra o fire\_seq:}
+a versão paralela com um processo e uma \textit{thread} já pode ser mais rápida que a sequencial,
+porque o laço sem desvios é vetorizado e as bordas são tratadas pela moldura (sem testes de
+limite), ou mais lenta, pelo custo das barreiras e da região paralela.
+
+\paragraph{Limitações.} A leitura da entrada, a geração da cobertura e da umidade e o
+\textit{checksum} são sequenciais por definição do enunciado (dependência do \texttt{rand\_r} e
+ordem linear exigida). Eles estão fora do tempo medido, mas limitam o tempo total de execução
+(lei de Amdahl) e concentram a memória da matriz completa no processo 0.
+
+% =====================================================================
+\section{Conclusão}
+
+A versão C/MPI/OpenMP combina decomposição 1D por blocos de linhas entre processos, com troca de
+apenas duas linhas por passo sobreposta ao cálculo, e paralelismo de \textit{threads} e SIMD
+dentro de cada processo, numa região paralela persistente e sem \texttt{critical} nem
+\texttt{atomic}. Ela reproduz exatamente a saída da versão sequencial para qualquer número de
+processos e \textit{threads}. \PREENCHER{resumo dos ganhos: melhor speedup e eficiência obtidos
+e em qual configuração}.
+
+\end{document}
