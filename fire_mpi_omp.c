@@ -177,7 +177,7 @@ static const char *le_zonas(FILE *fp, const Config *cfg, int *zonas)
         if (fscanf(fp, "%d %d %d %d %d", &z[0], &z[1], &z[2], &z[3], &z[4]) != 5)
             return "linha de zona invalida (esperado: passo linha_ini coluna_ini linha_fim coluna_fim)";
         if (z[0] < 0 || z[0] >= cfg->P)
-            return "passo de mapa_contencao fora do intervalo [0, P-1]";
+            return "passo de ativacao fora do intervalo [0, P-1]";
         if (z[1] > z[3] || z[2] > z[4])
             return "limites iniciais da zona nao podem ser maiores que os finais";
         // "completamente interna": mesma regra do Trab1, a zona nao pode
@@ -279,7 +279,7 @@ int main(int argc, char *argv[])
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
-    // ---------------- leitura e validacao (processo 0) ----------------
+    //leitura e validacao 
     if (rank == 0) {
         const char *msg = NULL;
         FILE *fp = NULL;
@@ -344,7 +344,7 @@ int main(int argc, char *argv[])
     int *desl_cel_cada_proc = malloc((size_t)nprocs * sizeof(int));// onde comecam as celulas de cada processo
     if (!qtd_cel_cada_proc || !desl_cel_cada_proc) aborta("falha na alocacao de memoria");
 
-    int base = L / nprocs, resto = L % nprocs;
+    int base = L / nprocs, resto = L % nprocs; //seria tipo um schedule(static)
     int nl = base + (rank < resto ? 1 : 0);                        // numero de linhas de cada processo
     int linha_ini = rank * base + (rank < resto ? rank : resto);   // 1a linha (global) de cada processo
     int ativos = nprocs < L ? nprocs : L;                          // processos com linhas (deveriam ser todos, so nao sao todos quando tem mais processos do que linhas)
@@ -384,7 +384,7 @@ int main(int argc, char *argv[])
 
     for (int z = 0; z < cfg.Z; z++) tem_zona[zonas[5 * z]] = 1;//vetor binario diz se tem zona ativando em cada passo
 
-    // estado inicial, focos e mapa de mapa_contencao do bloco local (fora do tempo)
+    // estado inicial, focos e mapa de contencao do bloco local (fora do tempo)
     #pragma omp parallel for num_threads(T) schedule(static)
     for (int r = 1; r <= nl; r++) {//cada linha eh de uma thread
         int lg = linha_ini + r - 1; // indice global da linha
@@ -395,13 +395,16 @@ int main(int argc, char *argv[])
             e[c + 1] = combustivel(cobertura[u + c]) ? EST_INTACTA : EST_NAO_COMB;
             mapa_contencao[u + c] = -1;
         }
-        // zonas sobrepostas: vale o menor passo
+        // zonas de contencao
         for (int z = 0; z < cfg.Z; z++) {
             const int *zz = zonas + 5 * z;
-            if (lg < zz[1] || lg > zz[3]) continue;
-            for (int c = zz[2]; c <= zz[4]; c++)
-                if (mapa_contencao[u + c] < 0 || zz[0] < mapa_contencao[u + c])
-                    mapa_contencao[u + c] = zz[0];
+            if (lg >= zz[1] && lg <= zz[3]){
+                for (int c = zz[2]; c <= zz[4]; c++){
+                    if (mapa_contencao[u + c] < 0 || zz[0] < mapa_contencao[u + c]){
+                        mapa_contencao[u + c] = zz[0];
+                    }
+                }
+            }
         }
     }
     for (int f = 0; f < cfg.F; f++) {
@@ -412,7 +415,7 @@ int main(int argc, char *argv[])
         tempo[(long long)r * W + c + 1] = (unsigned char)tempo_inicial(cobertura[(long long)(r - 1) * C + c]);
     }
 
-    // peso de cada vizinho de Moore com o vento, indice (dl+1)*3 + (dc+1),
+    // peso de cada vizinho com o vento, indice (dl+1)*3 + (dc+1),
     // onde (dl, dc) e a posicao do vizinho em relacao a celula
     int peso[9];
     for (int dl = -1; dl <= 1; dl++) {
@@ -425,8 +428,8 @@ int main(int argc, char *argv[])
         }
     }
 
-    // ---------------- nucleo cronometrado ----------------
-    long long glob[N_CONT] = {0};      // contadores globais do ultimo estado
+    // parte cronometrada
+    long long glob[N_CONT] = {0};// contadores globais do ultimo estado
     long long s_nao = 0, s_int = 0, s_cha = 0, s_que = 0, s_con = 0, s_ign = 0;
     long long borda[2][N_CONT];        // contadores das 2 linhas de borda (tasks)
     MPI_Request req[4];
@@ -446,7 +449,7 @@ int main(int argc, char *argv[])
                s_nao, s_int, s_cha, s_que, s_con, s_ign, \
                passos, parar, pico_passo, pico_qtd, total_ignicoes)
     {
-        // contagem do estado inicial (define se algum passo sera executado)
+        // contagem local por processo do estado inicial (define se algum passo sera executado)
         #pragma omp for schedule(static) reduction(+:s_nao, s_int, s_cha, s_que, s_con)
         for (int r = 1; r <= nl; r++) {
             const unsigned char *e = estado + (long long)r * W;
@@ -460,7 +463,7 @@ int main(int argc, char *argv[])
             }
         }
         #pragma omp master
-        {
+        {//contagem global
             long long loc[N_CONT] = {s_nao, s_int, s_cha, s_que, s_con, 0};
             MPI_Allreduce(loc, glob, N_CONT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
             parar = (glob[CT_CHAMAS] == 0); // sem fogo: nenhum passo
@@ -468,10 +471,9 @@ int main(int argc, char *argv[])
         }
         #pragma omp barrier
 
+        //nao tem como fazer paralelizacao dentre os passos
         for (int p = 0; p < P && !parar; p++) {
-            // 1) mapa_contencao das zonas do passo p (so intacta vira contencao).
-            // tem_zona[p] e igual para todas as threads, entao ou todas entram
-            // no omp for ou nenhuma
+            // ativacao das zonas do passo p (so intacta vira contencao).
             if (tem_zona[p]) {
                 #pragma omp for schedule(static)
                 for (int r = 1; r <= nl; r++) {
@@ -483,7 +485,7 @@ int main(int argc, char *argv[])
                 }
             }
 
-            // 2a) troca das linhas fantasmas, sem bloquear: a mestre so dispara
+            // troca das linhas superior e inferior, nao bloqueante
             #pragma omp master
             {
                 MPI_Irecv(estado, W, MPI_UNSIGNED_CHAR, viz_cima, 1, MPI_COMM_WORLD, &req[0]);
@@ -492,8 +494,7 @@ int main(int argc, char *argv[])
                 MPI_Isend(estado + (long long)nl * W, W, MPI_UNSIGNED_CHAR, viz_baixo, 1, MPI_COMM_WORLD, &req[3]);
             }
 
-            // 2b) linhas internas (2..nl-1) nao dependem das fantasmas: calcula
-            // enquanto as mensagens viajam. nowait: a mestre segue para o Waitall
+            // processa as linhas que nao estao na borda
             #pragma omp for schedule(static) nowait \
                 reduction(+:s_nao, s_int, s_cha, s_que, s_con, s_ign)
             for (int r = 2; r <= nl - 1; r++) {
@@ -508,8 +509,7 @@ int main(int argc, char *argv[])
                 s_ign += v[CT_IGNICOES];
             }
 
-            // 2c) quando as fantasmas chegam, as linhas de borda viram tasks;
-            // quem terminar as internas primeiro pega essas tasks na barreira
+            // precisa aguardar para processar as linhas da borda
             #pragma omp master
             {
                 MPI_Waitall(4, req, MPI_STATUSES_IGNORE);
