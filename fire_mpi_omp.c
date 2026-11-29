@@ -56,7 +56,7 @@ typedef struct {
     unsigned int seed;
 } Config;
 
-// falha depois da inicializacao (ex.: malloc): derruba todos os processos
+//derruba todos os processos
 static void aborta(const char *msg)
 {
     printf("Erro: %s\n", msg);
@@ -177,7 +177,7 @@ static const char *le_zonas(FILE *fp, const Config *cfg, int *zonas)
         if (fscanf(fp, "%d %d %d %d %d", &z[0], &z[1], &z[2], &z[3], &z[4]) != 5)
             return "linha de zona invalida (esperado: passo linha_ini coluna_ini linha_fim coluna_fim)";
         if (z[0] < 0 || z[0] >= cfg->P)
-            return "passo de ativacao fora do intervalo [0, P-1]";
+            return "passo de mapa_contencao fora do intervalo [0, P-1]";
         if (z[1] > z[3] || z[2] > z[4])
             return "limites iniciais da zona nao podem ser maiores que os finais";
         // "completamente interna": mesma regra do Trab1, a zona nao pode
@@ -335,73 +335,73 @@ int main(int argc, char *argv[])
     if (cfg.F > 0) MPI_Bcast(focos, 2 * cfg.F, MPI_INT, 0, MPI_COMM_WORLD);
     if (cfg.Z > 0) MPI_Bcast(zonas, 5 * cfg.Z, MPI_INT, 0, MPI_COMM_WORLD);
 
-    // sem const: alguns gcc tratam const como shared e brigam com default(none)
+    
     int L = cfg.L, C = cfg.C, P = cfg.P, T = cfg.T, limiar = cfg.limiar;
-    int W = C + 2; // largura com as colunas fantasmas
+    int W = C + 2; //com as colunas fantasmas
 
-    // ---------------- decomposicao em blocos de linhas ----------------
-    int *qtd_cel = malloc((size_t)nprocs * sizeof(int)); // celulas por processo (Scatterv/Gatherv)
-    int *desl_cel = malloc((size_t)nprocs * sizeof(int));
-    if (!qtd_cel || !desl_cel) aborta("falha na alocacao de memoria");
+    
+    int *qtd_cel_cada_proc = malloc((size_t)nprocs * sizeof(int)); // celulas por processo (para usar no Scatterv/Gatherv)
+    int *desl_cel_cada_proc = malloc((size_t)nprocs * sizeof(int));// onde comecam as celulas de cada processo
+    if (!qtd_cel_cada_proc || !desl_cel_cada_proc) aborta("falha na alocacao de memoria");
 
     int base = L / nprocs, resto = L % nprocs;
-    int nl = base + (rank < resto ? 1 : 0);                        // linhas locais
-    int linha_ini = rank * base + (rank < resto ? rank : resto);   // 1a linha global
-    int ativos = nprocs < L ? nprocs : L;                          // processos com linhas
+    int nl = base + (rank < resto ? 1 : 0);                        // numero de linhas de cada processo
+    int linha_ini = rank * base + (rank < resto ? rank : resto);   // 1a linha (global) de cada processo
+    int ativos = nprocs < L ? nprocs : L;                          // processos com linhas (deveriam ser todos, so nao sao todos quando tem mais processos do que linhas)
     for (int q = 0; q < nprocs; q++) {
         int nlq = base + (q < resto ? 1 : 0);
         int iniq = q * base + (q < resto ? q : resto);
-        qtd_cel[q] = nlq * C;
-        desl_cel[q] = iniq * C;
+        qtd_cel_cada_proc[q] = nlq * C;
+        desl_cel_cada_proc[q] = iniq * C;
     }
-    // vizinhos na decomposicao; MPI_PROC_NULL na borda deixa a troca virar no-op
+    // se nao tiver vizinho: MPI_PROC_NULL, isso faz com que nao haja troca de mensagens
     int viz_cima  = (rank > 0 && nl > 0) ? rank - 1 : MPI_PROC_NULL;
     int viz_baixo = (rank + 1 < ativos) ? rank + 1 : MPI_PROC_NULL;
 
-    long long n_local = (long long)nl * C;
-    long long n_moldura = (long long)(nl + 2) * W;
+    long long celulas_deste_proc = (long long)nl * C;
+    long long celulas_deste_proc_com_moldura = (long long)(nl + 2) * W;
 
-    unsigned char *cobertura = malloc((size_t)(n_local > 0 ? n_local : 1));
-    unsigned char *umidade = malloc((size_t)(n_local > 0 ? n_local : 1));
-    int *ativacao = malloc((size_t)(n_local > 0 ? n_local : 1) * sizeof(int));
+    unsigned char *cobertura = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));// operador ternairo pra evitar alocacoes nulas
+    unsigned char *umidade = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));// operador ternairo pra evitar alocacoes nulas
+    int *mapa_contencao = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1) * sizeof(int));// operador ternairo pra evitar alocacoes nulas
     // calloc: moldura comeca zerada = nao combustivel, tempo 0
-    unsigned char *estado = calloc((size_t)n_moldura, 1);
-    unsigned char *tempo = calloc((size_t)n_moldura, 1);
-    unsigned char *proximo_estado = calloc((size_t)n_moldura, 1);
-    unsigned char *proximo_tempo = calloc((size_t)n_moldura, 1);
-    char *tem_zona = calloc((size_t)(P > 0 ? P : 1), 1); // algum passo ativa zona em p?
-    if (!cobertura || !umidade || !ativacao || !estado || !tempo ||
+    unsigned char *estado = calloc((size_t)celulas_deste_proc_com_moldura, 1);
+    unsigned char *tempo = calloc((size_t)celulas_deste_proc_com_moldura, 1);
+    unsigned char *proximo_estado = calloc((size_t)celulas_deste_proc_com_moldura, 1);
+    unsigned char *proximo_tempo = calloc((size_t)celulas_deste_proc_com_moldura, 1);
+    char *tem_zona = calloc((size_t)(P > 0 ? P : 1), 1); // operador ternairo pra evitar alocacoes nulas
+    if (!cobertura || !umidade || !mapa_contencao || !estado || !tempo ||
         !proximo_estado || !proximo_tempo || !tem_zona)
         aborta("falha na alocacao de memoria");
 
     // cobertura e umidade: cada processo recebe so o seu bloco
-    MPI_Scatterv(cob_global, qtd_cel, desl_cel, MPI_UNSIGNED_CHAR,
-                 cobertura, (int)n_local, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
-    MPI_Scatterv(umid_global, qtd_cel, desl_cel, MPI_UNSIGNED_CHAR,
-                 umidade, (int)n_local, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    MPI_Scatterv(cob_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR,
+                 cobertura, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    MPI_Scatterv(umid_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR,
+                 umidade, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
     free(cob_global);
     free(umid_global);
 
-    for (int z = 0; z < cfg.Z; z++) tem_zona[zonas[5 * z]] = 1;
+    for (int z = 0; z < cfg.Z; z++) tem_zona[zonas[5 * z]] = 1;//vetor binario diz se tem zona ativando em cada passo
 
-    // estado inicial, focos e mapa de ativacao do bloco local (fora do tempo)
+    // estado inicial, focos e mapa de mapa_contencao do bloco local (fora do tempo)
     #pragma omp parallel for num_threads(T) schedule(static)
-    for (int r = 1; r <= nl; r++) {
-        int lg = linha_ini + r - 1; // linha global
-        long long u = (long long)(r - 1) * C;
-        unsigned char *e = estado + (long long)r * W;
+    for (int r = 1; r <= nl; r++) {//cada linha eh de uma thread
+        int lg = linha_ini + r - 1; // indice global da linha
+        long long u = (long long)(r - 1) * C;//indice da linha r em vetores sem moldura
+        unsigned char *e = estado + (long long)r * W;//indice da linha r em vetores com moldura
 
         for (int c = 0; c < C; c++) {
             e[c + 1] = combustivel(cobertura[u + c]) ? EST_INTACTA : EST_NAO_COMB;
-            ativacao[u + c] = -1;
+            mapa_contencao[u + c] = -1;
         }
         // zonas sobrepostas: vale o menor passo
         for (int z = 0; z < cfg.Z; z++) {
             const int *zz = zonas + 5 * z;
             if (lg < zz[1] || lg > zz[3]) continue;
             for (int c = zz[2]; c <= zz[4]; c++)
-                if (ativacao[u + c] < 0 || zz[0] < ativacao[u + c])
-                    ativacao[u + c] = zz[0];
+                if (mapa_contencao[u + c] < 0 || zz[0] < mapa_contencao[u + c])
+                    mapa_contencao[u + c] = zz[0];
         }
     }
     for (int f = 0; f < cfg.F; f++) {
@@ -440,7 +440,7 @@ int main(int argc, char *argv[])
 
     // regiao paralela persistente: as threads sao criadas uma vez so
     #pragma omp parallel default(none) num_threads(T) \
-        firstprivate(cobertura, umidade, ativacao, L, C, W, P, nl, limiar, \
+        firstprivate(cobertura, umidade, mapa_contencao, L, C, W, P, nl, limiar, \
                      viz_cima, viz_baixo, tem_zona, peso) \
         shared(estado, tempo, proximo_estado, proximo_tempo, glob, borda, req, \
                s_nao, s_int, s_cha, s_que, s_con, s_ign, \
@@ -469,14 +469,14 @@ int main(int argc, char *argv[])
         #pragma omp barrier
 
         for (int p = 0; p < P && !parar; p++) {
-            // 1) ativacao das zonas do passo p (so intacta vira contencao).
+            // 1) mapa_contencao das zonas do passo p (so intacta vira contencao).
             // tem_zona[p] e igual para todas as threads, entao ou todas entram
             // no omp for ou nenhuma
             if (tem_zona[p]) {
                 #pragma omp for schedule(static)
                 for (int r = 1; r <= nl; r++) {
                     unsigned char *e = estado + (long long)r * W;
-                    const int *at = ativacao + (long long)(r - 1) * C;
+                    const int *at = mapa_contencao + (long long)(r - 1) * C;
                     #pragma omp simd
                     for (int c = 1; c <= C; c++)
                         e[c] = (at[c - 1] == p && e[c] == EST_INTACTA) ? EST_CONTENCAO : e[c];
@@ -568,8 +568,8 @@ int main(int argc, char *argv[])
 
     // ---------------- checksum (fora do tempo) ----------------
     // junta estado e tempo (sem moldura) no processo 0
-    unsigned char *est_bloco = malloc((size_t)(n_local > 0 ? n_local : 1));
-    unsigned char *tem_bloco = malloc((size_t)(n_local > 0 ? n_local : 1));
+    unsigned char *est_bloco = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));
+    unsigned char *tem_bloco = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));
     unsigned char *est_global = NULL, *tem_global = NULL;
     if (!est_bloco || !tem_bloco) aborta("falha na alocacao de memoria");
     for (int r = 1; r <= nl; r++) {
@@ -581,10 +581,10 @@ int main(int argc, char *argv[])
         tem_global = malloc((size_t)L * C);
         if (!est_global || !tem_global) aborta("falha na alocacao de memoria");
     }
-    MPI_Gatherv(est_bloco, (int)n_local, MPI_UNSIGNED_CHAR,
-                est_global, qtd_cel, desl_cel, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
-    MPI_Gatherv(tem_bloco, (int)n_local, MPI_UNSIGNED_CHAR,
-                tem_global, qtd_cel, desl_cel, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    MPI_Gatherv(est_bloco, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR,
+                est_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+    MPI_Gatherv(tem_bloco, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR,
+                tem_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
 
     if (rank == 0) {
         unsigned long long checksum = 0;
@@ -619,9 +619,9 @@ int main(int argc, char *argv[])
     }
 
     free(est_global); free(tem_global); free(est_bloco); free(tem_bloco);
-    free(cobertura); free(umidade); free(ativacao);
+    free(cobertura); free(umidade); free(mapa_contencao);
     free(estado); free(tempo); free(proximo_estado); free(proximo_tempo);
-    free(tem_zona); free(focos); free(zonas); free(qtd_cel); free(desl_cel);
+    free(tem_zona); free(focos); free(zonas); free(qtd_cel_cada_proc); free(desl_cel_cada_proc);
 
     MPI_Finalize();
     return 0;
