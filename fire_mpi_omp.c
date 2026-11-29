@@ -416,7 +416,7 @@ int main(int argc, char *argv[])
     t_inicio = omp_get_wtime();
 
     // regiao paralela persistente: as threads sao criadas uma vez so
-    #pragma omp parallel default(none) num_threads(T) \
+    #pragma omp parallel num_threads(T) \
         firstprivate(cobertura, umidade, mapa_contencao, L, C, W, P, nl, limiar, \
                      viz_cima, viz_baixo, tem_zona, peso) \
         shared(estado, tempo, proximo_estado, proximo_tempo, glob, borda, req, \
