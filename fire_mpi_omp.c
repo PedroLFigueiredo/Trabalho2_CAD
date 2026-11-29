@@ -1,21 +1,3 @@
-// Trabalho 2 - SSC0903 - simulacao de incendio em C/MPI/OMP
-//
-// Estrategia (resumo, detalhes no relatorio):
-//  - decomposicao 1D por blocos de linhas: cada processo MPI fica com um bloco
-//    contiguo de linhas da matriz (as primeiras L % NPrc recebem uma linha a mais)
-//  - cada bloco local tem uma moldura: 1 linha fantasma em cima, 1 embaixo
-//    (vindas dos vizinhos MPI) e 1 coluna fantasma de cada lado. A moldura
-//    fica sempre "nao combustivel" na borda do dominio, entao o calculo do
-//    potencial nunca precisa testar limites da matriz
-//  - a cada passo so a linha de cima e a de baixo do bloco sao trocadas
-//    (MPI_Isend/MPI_Irecv), sobrepostas ao calculo das linhas internas
-//  - as linhas de borda (que dependem das fantasmas) viram omp tasks assim que
-//    a troca termina
-//  - contadores: reducao OpenMP dentro do processo + MPI_Allreduce entre os
-//    processos; o Allreduce tambem entrega a todos a condicao de parada
-//  - processo 0 le/valida a entrada e gera cobertura/umidade (rand_r e
-//    sequencial), depois distribui com MPI_Scatterv; no fim junta estado e
-//    tempo com MPI_Gatherv para o checksum
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -188,15 +170,7 @@ static const char *le_zonas(FILE *fp, const Config *cfg, int *zonas)
     return NULL;
 }
 
-// -------------------------------------------------------------------------
-// nucleo
-// -------------------------------------------------------------------------
-
-// calcula o proximo estado de uma linha local r (1..nl) e devolve os
-// contadores da linha em cont[]. Le as linhas r-1, r e r+1 do estado atual
-// (com moldura), entao a linha 1 e a nl dependem das linhas fantasmas.
-// Tudo sem desvio: o potencial e calculado para toda celula (so vale para as
-// intactas) e as escolhas viram selecoes, o que deixa o laco vetorizar.
+// esse eh o calculo de cada nova linha (aqui tem omp para dividir por threads)
 static void processa_linha(int r, int C, int limiar, const int *peso,
                            const unsigned char *cobertura,
                            const unsigned char *umidade,
@@ -526,20 +500,20 @@ int main(int argc, char *argv[])
             }
             #pragma omp barrier // tasks concluidas e reducao das internas pronta
 
-            // 3) estatisticas globais, 4) troca das matrizes, 5) parada
+            // estatisticas globais (juntar com as bordas), troca das matrizes, possivel parada
             #pragma omp master
             {
                 long long loc[N_CONT] = {
-                    s_nao + borda[0][CT_NAO_COMB]  + borda[1][CT_NAO_COMB],
-                    s_int + borda[0][CT_INTACTAS]  + borda[1][CT_INTACTAS],
-                    s_cha + borda[0][CT_CHAMAS]    + borda[1][CT_CHAMAS],
+                    s_nao + borda[0][CT_NAO_COMB] + borda[1][CT_NAO_COMB],
+                    s_int + borda[0][CT_INTACTAS] + borda[1][CT_INTACTAS],
+                    s_cha + borda[0][CT_CHAMAS] + borda[1][CT_CHAMAS],
                     s_que + borda[0][CT_QUEIMADAS] + borda[1][CT_QUEIMADAS],
                     s_con + borda[0][CT_CONTENCAO] + borda[1][CT_CONTENCAO],
-                    s_ign + borda[0][CT_IGNICOES]  + borda[1][CT_IGNICOES]
+                    s_ign + borda[0][CT_IGNICOES] + borda[1][CT_IGNICOES]
                 };
                 unsigned char *aux;
 
-                // um Allreduce soma os contadores e espalha a condicao de parada
+                // um Allreduce soma os contadores de todos os processos
                 MPI_Allreduce(loc, glob, N_CONT, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
                 passos++;
@@ -563,10 +537,10 @@ int main(int argc, char *argv[])
     }
     t_fim = omp_get_wtime();
     tempo_local = t_fim - t_inicio;
-    // tempo do nucleo = o do processo mais lento
+    // junta os tempos
     MPI_Reduce(&tempo_local, &tempo_nucleo, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
 
-    // ---------------- checksum (fora do tempo) ----------------
+    // checksum
     // junta estado e tempo (sem moldura) no processo 0
     unsigned char *est_bloco = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));
     unsigned char *tem_bloco = malloc((size_t)(celulas_deste_proc > 0 ? celulas_deste_proc : 1));
@@ -581,12 +555,13 @@ int main(int argc, char *argv[])
         tem_global = malloc((size_t)L * C);
         if (!est_global || !tem_global) aborta("falha na alocacao de memoria");
     }
+    //junta de dados para o checksum
     MPI_Gatherv(est_bloco, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR,
                 est_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
     MPI_Gatherv(tem_bloco, (int)celulas_deste_proc, MPI_UNSIGNED_CHAR,
                 tem_global, qtd_cel_cada_proc, desl_cel_cada_proc, MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
 
-    if (rank == 0) {
+    if (rank == 0) {//calculo do checksum
         unsigned long long checksum = 0;
         double percentual_queimado = 0.0, percentual_protegido = 0.0;
         long long total = (long long)L * C;
